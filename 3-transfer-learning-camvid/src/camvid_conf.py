@@ -149,7 +149,7 @@ LOSS = "ce_dice"       # ce / ce_dice (la migliore del punto 1)
 # Da dove partono i pesi:
 #   "imagenet"   variante 2: VGG16 ImageNet, testa nuova a 11 classi (come le run del punto 1, ma su CamVid)
 #   "cityscapes" variante 3: tutta la FCN di Cityscapes (CITYSCAPES_CKPT), classificatori ridotti a 11 classi
-INIT = "imagenet"
+INIT = "cityscapes"
 RUN_NAME = f"es3_{MODEL}_{LOSS}_{INIT}"  # cartella di output, es. outputs/es3_fcn8s_ce_dice_imagenet/
 
 # Variante 3: per ogni classe CamVid, la classe Cityscapes "rappresentante" di cui si copiano i pesi dei
