@@ -9,8 +9,6 @@ cambiano solo il dataset e i pesi di partenza. Fasi:
   4. confronto rapido: COMPARE_TRIALS lr tra quelle buone, wd fisso, COMPARE_EPOCHS epoche, scelta per mIoU
      di validazione. Senza clipping: si misura la norma del gradiente per scegliere la soglia, e la VRAM.
 
-Con COMPARE_LRS non vuota si rifà solo la fase 4 con quelle lr, aggiungendo i risultati a compare_lr.json.
-
 Uso: python camvid_babysitting.py   (risultati in outputs/babysitting_<RUN_NAME>/)
 Batch effettivo 8 (micro-batch 2 x accumulo 4), lo stesso di camvid_train.py: lr e wd si usano così come sono.
 """
@@ -48,10 +46,6 @@ LR_MIN_DROP = 0.80      # "scende" = loss finale sotto l'80% di quella iniziale 
 COMPARE_TRIALS = 4
 COMPARE_EPOCHS = 10
 COMPARE_WD = 6.65e-4    # wd della ricetta del punto 1 (run A)
-# Lista vuota: babysitting completo (fasi 1-4). Lista di lr: solo la fase 4 con queste lr, risultati AGGIUNTI a
-# compare_lr.json di un babysitting già fatto (es. lr tra la migliore e la prima che esplode, mai provate).
-# Variante 3: 1e-3 migliore ma al bordo (1e-2 esplode) -> stessa griglia logaritmica tra 1e-3 e 1e-2.
-COMPARE_LRS = [2.15e-3, 4.64e-3]
 
 
 # ------------------------------------------------------------------ fase 1
@@ -137,12 +131,10 @@ def find_learning_rate(train_dl) -> list[float]:
 
 
 # ------------------------------------------------------------------ fase 4
-def compare_learning_rates(lrs: list[float], train_dl, val_dl) -> list[dict]:
-    """Ogni lr per COMPARE_EPOCHS epoche, wd fisso, senza clipping; si salva il miglior mIoU di val.
-
-    I risultati si aggiungono a quelli già in compare_lr.json (stessa lr -> sostituita) e il totale è ordinato.
-    """
-    print(f"\n[4] Confronto di {len(lrs)} lr (wd {COMPARE_WD:g}, {COMPARE_EPOCHS} epoche, senza clipping)")
+def compare_learning_rates(good_lrs: list[float], train_dl, val_dl) -> list[dict]:
+    """COMPARE_TRIALS lr a distanza costante (in log) tra la più bassa e la più alta che scendono."""
+    lrs = np.logspace(math.log10(min(good_lrs)), math.log10(max(good_lrs)), COMPARE_TRIALS)
+    print(f"\n[4] Confronto di {COMPARE_TRIALS} lr (wd {COMPARE_WD:g}, {COMPARE_EPOCHS} epoche, senza clipping)")
     results = []
     for lr in lrs:
         model, optimizer, scaler = build_model(float(lr), COMPARE_WD)
@@ -157,8 +149,6 @@ def compare_learning_rates(lrs: list[float], train_dl, val_dl) -> list[dict]:
                 break
             best_miou = max(best_miou, evaluate(model, val_dl, DICE_WEIGHT)["miou"])
         finite = np.array([n for n in grad_norms if np.isfinite(n)])  # i passi saltati dall'AMP danno inf
-        if finite.size == 0:  # esplosa prima del primo passo dell'optimizer
-            finite = np.array([float("nan")])
         r = {"lr": float(lr), "wd": COMPARE_WD, "miou": best_miou, "exploded": exploded,
              "grad_norm_median": float(np.median(finite)), "grad_norm_p99": float(np.percentile(finite, 99)),
              "vram_peak_mb": torch.cuda.max_memory_allocated() / 2 ** 20}
@@ -167,12 +157,8 @@ def compare_learning_rates(lrs: list[float], train_dl, val_dl) -> list[dict]:
               f"p99 {r['grad_norm_p99']:.2f} | VRAM {r['vram_peak_mb']:.0f} MB" + (" | esplosa" if exploded else ""))
         del model, optimizer
         torch.cuda.empty_cache()
-    path = OUT_DIR / "compare_lr.json"
-    if path.exists():  # risultati di un babysitting precedente: si tengono quelli con lr diverse
-        new_lrs = {r["lr"] for r in results}
-        results += [r for r in json.loads(path.read_text()) if r["lr"] not in new_lrs]
     results.sort(key=lambda r: r["miou"], reverse=True)
-    path.write_text(json.dumps(results, indent=2))
+    (OUT_DIR / "compare_lr.json").write_text(json.dumps(results, indent=2))
     return results
 
 
@@ -182,34 +168,22 @@ def main() -> None:
     print(f"Modello: {conf.MODEL} | loss: {conf.LOSS} | pesi di partenza: {conf.INIT} | "
           f"{conf.IMG_HEIGHT}x{conf.IMG_WIDTH} | batch {BATCH_SIZE} x {ACCUM_STEPS} accumuli | output: {OUT_DIR}")
 
+    # Fasi 1-2: 20 immagini di train senza augmentation, caricate una volta in memoria
+    images, masks = collect_split(conf.DATA_ROOT / "train", conf.DATA_ROOT / "train_labels")
+    tiny = CamVidDataset(images[:OVERFIT_IMAGES], masks[:OVERFIT_IMAGES], get_val_transforms())
+    imgs, labels = map(torch.stack, zip(*[tiny[i] for i in range(len(tiny))]))
+    batches = [(imgs[i:i + BATCH_SIZE], labels[i:i + BATCH_SIZE]) for i in range(0, len(imgs), BATCH_SIZE)]
+    check_initial_loss(batches[0])
+    overfit_small_subset(batches)
+
     # Fasi 3-4: train con augmentation (come camvid_train.py), val senza
     train_dl = build_split("train", batch_size=BATCH_SIZE, augment=True)
     val_dl = build_split("val", batch_size=BATCH_SIZE)
-
-    if COMPARE_LRS:  # solo fase 4 con le lr scelte a mano (fasi 1-3 già fatte)
-        assert (OUT_DIR / "compare_lr.json").exists(), "COMPARE_LRS serve dopo un babysitting completo"
-        results = compare_learning_rates(COMPARE_LRS, train_dl, val_dl)
-    else:
-        # Fasi 1-2: 20 immagini di train senza augmentation, caricate una volta in memoria
-        images, masks = collect_split(conf.DATA_ROOT / "train", conf.DATA_ROOT / "train_labels")
-        tiny = CamVidDataset(images[:OVERFIT_IMAGES], masks[:OVERFIT_IMAGES], get_val_transforms())
-        imgs, labels = map(torch.stack, zip(*[tiny[i] for i in range(len(tiny))]))
-        batches = [(imgs[i:i + BATCH_SIZE], labels[i:i + BATCH_SIZE]) for i in range(0, len(imgs), BATCH_SIZE)]
-        check_initial_loss(batches[0])
-        overfit_small_subset(batches)
-
-        good_lrs = find_learning_rate(train_dl)
-        if not good_lrs:
-            print("Nessuna lr fa scendere la loss: controlla normalizzazione e mapping delle etichette.")
-            return
-        # COMPARE_TRIALS lr a distanza costante (in log) tra la più bassa e la più alta che scendono
-        lrs = np.logspace(math.log10(min(good_lrs)), math.log10(max(good_lrs)), COMPARE_TRIALS)
-        results = compare_learning_rates([float(lr) for lr in lrs], train_dl, val_dl)
-
-    print("\nTutte le lr confrontate (miglior mIoU di val in 10 epoche):")
-    for r in results:
-        print(f"    lr {r['lr']:.2e} | mIoU val {r['miou']:.4f} | norma gradiente mediana {r['grad_norm_median']:.2f}, "
-              f"p99 {r['grad_norm_p99']:.2f}" + (" | esplosa" if r["exploded"] else ""))
+    good_lrs = find_learning_rate(train_dl)
+    if not good_lrs:
+        print("Nessuna lr fa scendere la loss: controlla normalizzazione e mapping delle etichette.")
+        return
+    results = compare_learning_rates(good_lrs, train_dl, val_dl)
     best = results[0]
     print(f"\nMigliore: lr = {best['lr']:.2e}, wd = {best['wd']:.2e}, mIoU val = {best['miou']:.4f}; "
           f"soglia di clipping suggerita ~2.5 x mediana = {2.5 * best['grad_norm_median']:.1f} "
