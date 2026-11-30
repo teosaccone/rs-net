@@ -8,7 +8,7 @@ Implementazione in PyTorch puro di **Activation Maximization** per visualizzare 
 - [`src/model_loader.py`](src/model_loader.py): ispezione integrità dei `.pth`, rilevamento automatico architettura (`fcn8s`/`fcn32s`) e numero classi, preparazione del modello (`eval()`, `requires_grad_(False)`, `ReLU.inplace = False`).
 - [`src/activation_maximization.py`](src/activation_maximization.py): `FeatureHook`, parameterizzazione in frequenza 2D (`torch.fft.irfft2`), parameterizzazione pixel (baseline), obiettivi `mean`/`center`/`contrast`, Total Variation + L2 + transformation robustness (jitter, micro-scale, micro-rotazione).
 - [`src/filter_selection.py`](src/filter_selection.py): selezione automatica data-free di canali attivi e diversificati (MMR coseno) + confronto opzionale con patch reali se `DATA_ROOT` è disponibile.
-- [`src/run_xai.py`](src/run_xai.py): runner completo degli esperimenti (`exp1_ablation_priors`, `exp2_hierarchy_*`, `exp2_center_rf_*`, `exp2_backbone_fcn8s_vs_fcn32s`, `exp3_classes_*`, `exp4_fcn8s_skip_dissection`, `summary.json`).
+- [`src/run_xai.py`](src/run_xai.py): runner completo con modalità di default `--mode center-ch0` (singolo neurone centrale del canale `0` per ogni layer: `exp_center_ch0_<arch>.png`, `exp_center_ch0_fcn32s_vs_fcn8s.png`, `tiles/`), più `--mode full` per la suite completa (`exp1`..`exp5`) e `summary.json`.
 - [`kaggle_activation_maximization.ipynb`](kaggle_activation_maximization.ipynb): notebook pronto per Kaggle GPU.
 
 ## Esecuzione su Kaggle

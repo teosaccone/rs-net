@@ -67,6 +67,33 @@ SELECTED_LAYERS: list[tuple[str, str, str]] = [
     ("head.drop7", "fc7_relu", "pre_classifier_abstractions"),
 ]
 
+# Tutti i layer principali (per la modalità semplificata: singolo neurone centrale del canale 0 di ogni layer)
+# (module_name, short_label, stride)
+ALL_CENTER_CH0_LAYERS: list[tuple[str, str, int]] = [
+    ("backbone.features.1", "conv1_1", 1),
+    ("backbone.features.3", "conv1_2", 1),
+    ("backbone.features.6", "conv2_1", 2),
+    ("backbone.features.8", "conv2_2", 2),
+    ("backbone.features.11", "conv3_1", 4),
+    ("backbone.features.13", "conv3_2", 4),
+    ("backbone.features.15", "conv3_3", 4),
+    ("backbone.features.18", "conv4_1", 8),
+    ("backbone.features.20", "conv4_2", 8),
+    ("backbone.features.22", "conv4_3", 8),
+    ("backbone.features.25", "conv5_1", 16),
+    ("backbone.features.27", "conv5_2", 16),
+    ("backbone.features.29", "conv5_3", 16),
+    ("head.drop6", "fc6_relu", 32),
+    ("head.drop7", "fc7_relu", 32),
+    ("head.score_fr", "score_fr", 32),
+    ("output", "output", 1),
+]
+
+FCN8S_SKIP_LAYERS: list[tuple[str, str, int]] = [
+    ("score_pool4", "score_pool4", 16),
+    ("score_pool3", "score_pool3", 8),
+]
+
 # Classi rappresentative di Cityscapes: stuff estesi, oggetti compatti, classi sottili (THIN_CLASSES)
 SELECTED_CLASS_NAMES: list[str] = [
     "road",

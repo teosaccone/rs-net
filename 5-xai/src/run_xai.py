@@ -71,7 +71,7 @@ def _render_grid(
                 ax.set_ylabel(row_labels[r], fontsize=10, rotation=90, labelpad=8)
 
     fig.suptitle(title, fontsize=12)
-    fig.tight_layout()
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     save_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -474,14 +474,109 @@ def run_optional_real_comparison(
         )
 
 
+def run_center_ch0_all_layers(
+    models: dict[str, tuple[torch.nn.Module, dict[str, Any]]],
+    steps: int,
+    input_size: tuple[int, int],
+    seed: int,
+    out_dir: Path,
+    records: list[dict[str, Any]],
+) -> None:
+    """Modalità semplificata: singolo neurone centrale (`center`) del canale 0 per ogni layer."""
+    results_by_arch: dict[str, dict[str, tuple[AMResult, str]]] = {}
+
+    for arch, (model, _info) in models.items():
+        am = ActivationMaximization(model)
+        layers = list(xai_conf.ALL_CENTER_CH0_LAYERS)
+        if arch == "fcn8s":
+            # Inserisce score_pool4 e score_pool3 prima di output
+            layers = layers[:-1] + xai_conf.FCN8S_SKIP_LAYERS + layers[-1:]
+
+        arch_map: dict[str, tuple[AMResult, str]] = {}
+        tiles: list[np.ndarray] = []
+        titles: list[str] = []
+
+        for layer_name, short_label, stride in layers:
+            # Nei layer iniziali a campo recettivo piccolo si evita jitter eccessivo per non sfocare i bordi.
+            jitter = 0 if stride <= 2 else 2
+            cfg = ActivationMaximizationConfig(
+                input_size=input_size,
+                steps=steps,
+                lr=0.05,
+                param_mode="fourier",
+                objective_mode="center",
+                tv_weight=1.5,
+                l2_weight=0.35,
+                jitter_px=jitter,
+                scale_range=(1.0, 1.0),
+                rotate_deg=0.0,
+                seed=seed,
+            )
+            res = am.maximize(layer_name, target_idx=0, cfg=cfg)
+            arch_map[layer_name] = (res, short_label)
+            tiles.append(res.image_np)
+            titles.append(f"{short_label} | ch 0\n(act {res.final_activation:.2f})")
+            _record_result(
+                records,
+                out_dir / "tiles",
+                f"center_ch0_{arch}_{short_label}",
+                arch,
+                res,
+                f"center ch 0 @ {short_label}",
+            )
+
+        results_by_arch[arch] = arch_map
+        n_cols = 5
+        rows_imgs = [tiles[i : i + n_cols] for i in range(0, len(tiles), n_cols)]
+        rows_titles = [titles[i : i + n_cols] for i in range(0, len(titles), n_cols)]
+        _render_grid(
+            rows_imgs,
+            row_labels=[f"blocco {i + 1}" for i in range(len(rows_imgs))],
+            col_labels=rows_titles,
+            title=f"{arch.upper()} — Neurone centrale (`center`), canale 0 per ogni layer",
+            save_path=out_dir / f"exp_center_ch0_{arch}.png",
+            cell_size=(2.8, 2.9),
+        )
+
+    # Confronto diretto tra FCN-32s e FCN-8s su tutti i layer condivisi
+    if "fcn8s" in results_by_arch and "fcn32s" in results_by_arch:
+        cmp_rows: list[list[np.ndarray]] = []
+        cmp_titles: list[list[str]] = []
+        cmp_labels: list[str] = []
+        for layer_name, short_label, _ in xai_conf.ALL_CENTER_CH0_LAYERS:
+            r32, _ = results_by_arch["fcn32s"][layer_name]
+            r8, _ = results_by_arch["fcn8s"][layer_name]
+            cmp_rows.append([r32.image_np, r8.image_np])
+            cmp_titles.append([
+                f"FCN-32s (act {r32.final_activation:.2f})",
+                f"FCN-8s (act {r8.final_activation:.2f})",
+            ])
+            cmp_labels.append(f"{short_label} (ch 0)")
+
+        _render_grid(
+            cmp_rows,
+            row_labels=cmp_labels,
+            col_labels=cmp_titles,
+            title="FCN-32s vs FCN-8s — Neurone centrale (`center`), canale 0 per ogni layer",
+            save_path=out_dir / "exp_center_ch0_fcn32s_vs_fcn8s.png",
+            cell_size=(3.0, 2.6),
+        )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Activation Maximization per FCN-8s e FCN-32s (Kaggle-ready).")
+    parser.add_argument(
+        "--mode",
+        choices=("center-ch0", "full"),
+        default="center-ch0",
+        help="'center-ch0' (default): singolo neurone centrale del canale 0 per ogni layer; 'full': suite completa.",
+    )
     parser.add_argument("--fcn8s-ckpt", type=Path, default=None, help="Percorso esplicito al checkpoint FCN-8s.")
     parser.add_argument("--fcn32s-ckpt", type=Path, default=None, help="Percorso esplicito al checkpoint FCN-32s.")
     parser.add_argument("--output-dir", type=Path, default=xai_conf.OUTPUT_DIR, help="Directory di output.")
-    parser.add_argument("--data-root", type=Path, default=None, help="Percorso opzionale Cityscapes (solo per Exp 5).")
+    parser.add_argument("--data-root", type=Path, default=None, help="Percorso opzionale Cityscapes (solo per Exp 5 in --mode full).")
     parser.add_argument("--steps", type=int, default=260, help="Iterazioni di ottimizzazione per target.")
-    parser.add_argument("--n-filters", type=int, default=4, help="Numero di filtri per layer in Exp 2.")
+    parser.add_argument("--n-filters", type=int, default=4, help="Numero di filtri per layer in Exp 2 (--mode full).")
     parser.add_argument("--img-size", type=int, nargs=2, default=list(xai_conf.TARGET_INPUT_SIZE), metavar=("H", "W"))
     parser.add_argument("--seed", type=int, default=xai_conf.SEED)
     parser.add_argument("--skip-data", action="store_true", help="Forza modalità data-free anche se DATA_ROOT esiste.")
@@ -498,7 +593,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
-    print(f"Ambiente Kaggle: {xai_conf.ON_KAGGLE} | CUDA disponibile: {torch.cuda.is_available()} | Output: {out_dir}")
+    print(f"Modalità: {args.mode} | Kaggle: {xai_conf.ON_KAGGLE} | CUDA: {torch.cuda.is_available()} | Output: {out_dir}")
 
     found, warnings = discover_checkpoints(args.fcn8s_ckpt, args.fcn32s_ckpt)
     for w in warnings:
@@ -522,42 +617,46 @@ def main() -> None:
     records: list[dict[str, Any]] = []
     primary_arch = "fcn8s" if "fcn8s" in models else next(iter(models))
     primary_model, primary_info = models[primary_arch]
-
-    # Esperimento 1: ablation prior
-    run_ablation_priors(
-        ActivationMaximization(primary_model),
-        primary_arch,
-        primary_info["class_names"],
-        steps,
-        input_size,
-        args.seed,
-        out_dir,
-        records,
-    )
-
-    # Esperimento 2: gerarchia dei layer per ciascun modello e confronto backbone condiviso
     selected_by_arch: dict[str, dict[str, list[int]]] = {}
-    for arch, (model, _info) in models.items():
-        selected_by_arch[arch] = run_layer_hierarchy(
-            ActivationMaximization(model), arch, n_filters, steps, input_size, args.seed, out_dir, records
+
+    if args.mode == "center-ch0":
+        run_center_ch0_all_layers(models, steps, input_size, args.seed, out_dir, records)
+    else:
+        # Esperimento 1: ablation prior
+        run_ablation_priors(
+            ActivationMaximization(primary_model),
+            primary_arch,
+            primary_info["class_names"],
+            steps,
+            input_size,
+            args.seed,
+            out_dir,
+            records,
         )
-    ref_channels = selected_by_arch.get("fcn8s", selected_by_arch[primary_arch])
-    run_backbone_comparison(models, ref_channels, steps, input_size, args.seed, out_dir, records)
 
-    # Esperimento 3: confronto classi FCN-32s vs FCN-8s
-    run_class_comparison(models, steps, args.seed, out_dir, records)
+        # Esperimento 2: gerarchia dei layer per ciascun modello e confronto backbone condiviso
+        for arch, (model, _info) in models.items():
+            selected_by_arch[arch] = run_layer_hierarchy(
+                ActivationMaximization(model), arch, n_filters, steps, input_size, args.seed, out_dir, records
+            )
+        ref_channels = selected_by_arch.get("fcn8s", selected_by_arch[primary_arch])
+        run_backbone_comparison(models, ref_channels, steps, input_size, args.seed, out_dir, records)
 
-    # Esperimento 4: dissezione degli skip di FCN-8s
-    run_fcn8s_skip_dissection(models, steps, input_size, args.seed, out_dir, records)
+        # Esperimento 3: confronto classi FCN-32s vs FCN-8s
+        run_class_comparison(models, steps, args.seed, out_dir, records)
 
-    # Esperimento 5: confronto opzionale con patch reali (solo se DATA_ROOT disponibile)
-    data_root = None if args.skip_data else (args.data_root or xai_conf.find_cityscapes_data_root())
-    if data_root is not None:
-        print(f"Trovato dataset Cityscapes in '{data_root}': esecuzione Exp 5 (real vs synthetic)...")
-        run_optional_real_comparison(models, ref_channels, data_root, steps, input_size, args.seed, out_dir, records)
+        # Esperimento 4: dissezione degli skip di FCN-8s
+        run_fcn8s_skip_dissection(models, steps, input_size, args.seed, out_dir, records)
+
+        # Esperimento 5: confronto opzionale con patch reali (solo se DATA_ROOT disponibile)
+        data_root = None if args.skip_data else (args.data_root or xai_conf.find_cityscapes_data_root())
+        if data_root is not None:
+            print(f"Trovato dataset Cityscapes in '{data_root}': esecuzione Exp 5 (real vs synthetic)...")
+            run_optional_real_comparison(models, ref_channels, data_root, steps, input_size, args.seed, out_dir, records)
 
     elapsed = time.perf_counter() - t0
     summary = {
+        "mode": args.mode,
         "on_kaggle": xai_conf.ON_KAGGLE,
         "cuda_available": torch.cuda.is_available(),
         "device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",

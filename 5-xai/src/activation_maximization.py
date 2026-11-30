@@ -200,6 +200,20 @@ class ActivationMaximization:
         self.mean = torch.tensor(xai_conf.IMAGENET_MEAN, dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(xai_conf.IMAGENET_STD, dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
 
+    def _resolve_pre_relu_layer(self, layer_name: str) -> str | None:
+        """Restituisce il layer pre-ReLU associato (se esiste) per uscire da eventuali zone morte ReLU."""
+        modules = dict(self.model.named_modules())
+        if layer_name.startswith("backbone.features.") and isinstance(modules.get(layer_name), nn.ReLU):
+            idx = int(layer_name.split(".")[-1])
+            prev_name = f"backbone.features.{idx - 1}"
+            if prev_name in modules:
+                return prev_name
+        if layer_name == "head.drop6" and "head.fc6" in modules:
+            return "head.fc6"
+        if layer_name == "head.drop7" and "head.fc7" in modules:
+            return "head.fc7"
+        return None
+
     def _build_param(self, cfg: ActivationMaximizationConfig) -> nn.Module:
         h, w = cfg.input_size
         if cfg.param_mode == "fourier":
@@ -236,12 +250,15 @@ class ActivationMaximization:
 
         history: dict[str, list[float]] = {"objective": [], "tv_loss": [], "l2_loss": [], "total_loss": []}
         use_hook = layer_name != "output"
+        pre_layer_name = self._resolve_pre_relu_layer(layer_name) if use_hook else None
 
         hook_ctx = FeatureHook(self.model, layer_name) if use_hook else None
+        pre_hook_ctx = FeatureHook(self.model, pre_layer_name) if pre_layer_name is not None else None
         act_shape: tuple[int, ...] = ()
 
         try:
             hook = hook_ctx.__enter__() if hook_ctx is not None else None
+            pre_hook = pre_hook_ctx.__enter__() if pre_hook_ctx is not None else None
             for step in range(cfg.steps):
                 optimizer.zero_grad()
                 img_01 = param_mod()
@@ -270,9 +287,21 @@ class ActivationMaximization:
                     border_frac=cfg.border_frac,
                     contrast_weight=cfg.contrast_weight,
                 )
+
+                # Se il neurone ReLU parte a 0 (gradiente nullo), usa il corrispondente logit pre-ReLU finché non supera 0.
+                obj_for_grad = obj
+                if pre_hook is not None and pre_hook.activation is not None and float(obj.item()) <= 1e-7:
+                    obj_for_grad = compute_spatial_objective(
+                        pre_hook.activation,
+                        target_idx=target_idx,
+                        mode=cfg.objective_mode,
+                        border_frac=cfg.border_frac,
+                        contrast_weight=cfg.contrast_weight,
+                    )
+
                 tv = total_variation_loss(img_01)
                 l2 = ((img_01 - 0.5) ** 2).mean()
-                loss = -obj + cfg.tv_weight * tv + cfg.l2_weight * l2
+                loss = -obj_for_grad + cfg.tv_weight * tv + cfg.l2_weight * l2
 
                 loss.backward()
                 optimizer.step()
@@ -283,6 +312,8 @@ class ActivationMaximization:
                 history["l2_loss"].append(float(l2.item()))
                 history["total_loss"].append(float(loss.item()))
         finally:
+            if pre_hook_ctx is not None:
+                pre_hook_ctx.__exit__(None, None, None)
             if hook_ctx is not None:
                 hook_ctx.__exit__(None, None, None)
 
