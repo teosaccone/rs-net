@@ -8,6 +8,7 @@ Uso: python camvid_figures.py   (risultati in outputs/figures_es3/, le figure de
 Produce:
   iou_gain_<a>_vs_<b>.png  IoU di test per classe di due run e differenza b - a (sotto)
   val_miou.png             mIoU di validazione per epoca delle run addestrate (lo zero-shot non ha epoche)
+  loss_curves.png          loss di train (tratteggiata) e di validazione (continua) per epoca, stesse run
   iou_per_class.png        IoU di test per classe, run affiancate
   f1_per_class.png         F1 di test per classe, run affiancate
   recall_pred_gt.png       per classe: recall e pixel predetti / pixel veri (sotto 1 = sotto-predetta)
@@ -136,6 +137,31 @@ def plot_val_miou(runs: dict) -> None:
     ax.legend()
     fig.tight_layout()
     fig.savefig(OUT_DIR / "val_miou.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_loss_curves(runs: dict) -> None:
+    """Train loss (tratteggiata) e val loss (continua) per epoca, un colore per run addestrata (da log.csv)."""
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    for name, (_, run_dir, color) in runs.items():
+        if not (run_dir / "log.csv").exists():  # zero-shot: nessun training
+            continue
+        with open(run_dir / "log.csv", newline="") as f:
+            log = list(csv.DictReader(f))
+        epochs = [int(row["epoch"]) for row in log]
+        train_loss = [float(row["train_loss"]) for row in log]
+        val_loss = [float(row["val_loss"]) for row in log]
+        ax.plot(epochs, train_loss, "--", color=color, linewidth=1.5, label=f"{name}: train")
+        ax.plot(epochs, val_loss, "-", color=color, linewidth=2, label=f"{name}: val")
+        # Pallino sulla val loss all'epoca di best.pth (miglior mIoU di val, non minima val loss)
+        best = int(np.argmax([float(row["val_miou"]) for row in log]))
+        ax.plot(epochs[best], val_loss[best], "o", color=color, markersize=8)
+    ax.set(xlabel="epoca", ylabel=f"loss ({conf.LOSS})",
+           title="CamVid: loss di train (tratteggiata) e di validazione (continua); pallino = best.pth")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(OUT_DIR / "loss_curves.png", dpi=150)
     plt.close(fig)
 
 
@@ -284,6 +310,7 @@ def main() -> None:
         if before in metrics and after in metrics:
             plot_iou_gain(metrics, runs, before, after)
     plot_val_miou(runs)
+    plot_loss_curves(runs)
     plot_per_class(metrics, runs, "iou")
     plot_per_class(metrics, runs, "f1")
     plot_recall_pred_gt(metrics, runs)
