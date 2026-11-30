@@ -4,6 +4,7 @@ Uguali al punto 1: dice_loss, compute_loss, train_one_epoch (AMP, clipping, accu
 evaluate. Nuovo: build_model sceglie da dove partono i pesi (camvid_conf.INIT):
   "imagenet"   variante 2: VGG16 ImageNet + classificatori a zero con 11 uscite
   "cityscapes" variante 3: tutti i pesi della FCN di Cityscapes, classificatori ridotti da 19 a 11 classi
+Con camvid_conf.FREEZE = "conv" (variante 3b) conv1-conv5 restano congelati (freeze_layers).
 """
 import math
 
@@ -73,11 +74,23 @@ def create_model(init: str = conf.INIT, model_name: str = conf.MODEL) -> torch.n
     raise ValueError(f"INIT sconosciuto: {init}")
 
 
+def freeze_layers(model: torch.nn.Module, freeze: str = conf.FREEZE) -> None:
+    """Congela una parte della rete (requires_grad = False): quei pesi non ricevono gradiente né aggiornamenti.
+    VGG non ha BatchNorm, quindi non serve mettere niente in eval()."""
+    if freeze == "conv":
+        model.backbone.requires_grad_(False)  # conv1-conv5: tutto VGGBackbone.features
+    elif freeze != "none":
+        raise ValueError(f"FREEZE sconosciuto: {freeze}")
+
+
 def build_model(lr: float, wd: float, dropout: bool = True, momentum: float = 0.9,
-                init: str = conf.INIT, model_name: str = conf.MODEL):
+                init: str = conf.INIT, model_name: str = conf.MODEL, freeze: str = conf.FREEZE):
     """Rete + SGD + GradScaler, sempre con lo stesso seed (come build_model del punto 1)."""
     seed_everything(conf.SEED)
     model = create_model(init, model_name).cuda()
+    # Variante 3b: i pesi congelati restano fuori dall'optimizer (filtro sotto) -> niente momentum né wd;
+    # nessun parametro del backbone richiede gradiente, quindi il backward si ferma a fc6 e alle skip
+    freeze_layers(model, freeze)
     if not dropout:
         model.head.drop6.p = model.head.drop7.p = 0.0
     params = [p for p in model.parameters() if p.requires_grad]  # gli upsampling congelati restano fuori

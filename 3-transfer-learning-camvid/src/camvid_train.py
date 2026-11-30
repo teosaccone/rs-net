@@ -55,6 +55,8 @@ HPARAMS = {
     # babysitting: lr 4.64e-3 migliore (val mIoU 0.761 in 10 epoche; 1e-2 esplode), norma gradiente mediana 2.0,
     # p99 10.8
     "es3_fcn8s_ce_dice_cityscapes": (4.64e-3, 6.65e-4, 1.0, 5.0),
+    # variante 3b: conv1-conv5 congelati (camvid_conf.FREEZE = "conv"); lr e clipping dal babysitting
+    "es3_fcn8s_ce_dice_cityscapes_freeze_conv": (None, None, 1.0, None),
 }
 LR, WD, DICE_WEIGHT, MAX_GRAD_NORM = HPARAMS[RUN_NAME]
 
