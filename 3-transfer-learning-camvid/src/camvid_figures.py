@@ -40,9 +40,10 @@ from camvid_utils import cityscapes_to_camvid_index, decode_segmap, to_camvid_so
 OUT_DIR = conf.OUTPUT_DIR / "figures_es3"
 
 # Nome in figura -> (pesi di partenza, cartella della run, etichetta nei nomi dei file).
-# "zero-shot" = rete di Cityscapes non riaddestrata; le varianti 3 e 3b hanno lo stesso init ma etichette diverse
+# "zero-shot" = rete di Cityscapes non riaddestrata (in figura "Senza fine-tuning": "zero-shot" in senso stretto
+# indica classi mai viste, qui cambia solo il dominio); le varianti 3 e 3b hanno lo stesso init ma etichette diverse
 RUNS = {
-    "Zero-shot (Cityscapes)": ("zero-shot", conf.OUTPUT_DIR / "es3_zero_shot", "zero_shot"),
+    "Senza fine-tuning (Cityscapes)": ("zero-shot", conf.OUTPUT_DIR / "es3_zero_shot", "zero_shot"),
     "Fine-tuning da ImageNet": ("imagenet", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_imagenet", "imagenet"),
     "Fine-tuning da Cityscapes": ("cityscapes", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_cityscapes",
                                   "cityscapes"),
@@ -53,7 +54,7 @@ RUNS = {
 # grigio per lo zero-shot (riferimento senza training), poi blu e arancio come nel punto 1, viola per la 3b
 RUN_COLORS = ["#8c8c8c", "#2a78d6", "#eb6834", "#7b4fc9"]
 # Coppie (prima, dopo) per i grafici del guadagno per classe
-GAIN_PAIRS = [("Zero-shot (Cityscapes)", "Fine-tuning da ImageNet"),
+GAIN_PAIRS = [("Senza fine-tuning (Cityscapes)", "Fine-tuning da ImageNet"),
               ("Fine-tuning da ImageNet", "Fine-tuning da Cityscapes"),
               ("Fine-tuning da Cityscapes", "Fine-tuning da Cityscapes, conv congelati")]
 GAIN_COLORS = ("#1baf7a", "#d64545")  # differenza positiva / negativa
