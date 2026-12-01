@@ -1,6 +1,7 @@
 """Figure del punto 3 per la relazione (stesse di figures.py del punto 1, più il guadagno per classe).
 
-Run confrontate (RUNS): variante 1 zero-shot, variante 2 ImageNet, variante 3 Cityscapes. Una run la cui
+Run confrontate (RUNS): variante 1 zero-shot, variante 2 ImageNet, variante 3 Cityscapes, variante 3b
+Cityscapes con conv1-conv5 congelati. Una run la cui
 cartella non esiste ancora (es. la variante 3) viene saltata: basta rilanciare lo script a run finita.
 
 Uso: python camvid_figures.py   (risultati in outputs/figures_es3/, le figure del punto 1 non si toccano)
@@ -9,6 +10,7 @@ Produce:
   iou_gain_<a>_vs_<b>.png  IoU di test per classe di due run e differenza b - a (sotto)
   val_miou.png             mIoU di validazione per epoca delle run addestrate (lo zero-shot non ha epoche)
   loss_curves.png          loss di train (tratteggiata) e di validazione (continua) per epoca, stesse run
+  ce_dice_curves.png       CE e Dice separate per epoca (solo le run che le hanno nel log: dalla 3b in poi)
   iou_per_class.png        IoU di test per classe, run affiancate
   f1_per_class.png         F1 di test per classe, run affiancate
   recall_pred_gt.png       per classe: recall e pixel predetti / pixel veri (sotto 1 = sotto-predetta)
@@ -37,18 +39,23 @@ from camvid_utils import cityscapes_to_camvid_index, decode_segmap, to_camvid_so
 # ------------------------------------------------------------------ parametri
 OUT_DIR = conf.OUTPUT_DIR / "figures_es3"
 
-# Nome in figura -> (pesi di partenza, cartella della run). "zero-shot" = rete di Cityscapes non riaddestrata
+# Nome in figura -> (pesi di partenza, cartella della run, etichetta nei nomi dei file).
+# "zero-shot" = rete di Cityscapes non riaddestrata; le varianti 3 e 3b hanno lo stesso init ma etichette diverse
 RUNS = {
-    "Zero-shot (Cityscapes)": ("zero-shot", conf.OUTPUT_DIR / "es3_zero_shot"),
-    "Fine-tuning da ImageNet": ("imagenet", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_imagenet"),
-    "Fine-tuning da Cityscapes": ("cityscapes", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_cityscapes"),
+    "Zero-shot (Cityscapes)": ("zero-shot", conf.OUTPUT_DIR / "es3_zero_shot", "zero_shot"),
+    "Fine-tuning da ImageNet": ("imagenet", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_imagenet", "imagenet"),
+    "Fine-tuning da Cityscapes": ("cityscapes", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_cityscapes",
+                                  "cityscapes"),
+    "Fine-tuning da Cityscapes, conv congelati": (
+        "cityscapes", conf.OUTPUT_DIR / f"es3_{conf.MODEL}_{conf.LOSS}_cityscapes_freeze_conv", "cityscapes_freeze_conv"),
 }
 # Un colore fisso per run, nell'ordine di RUNS (una run che manca non fa cambiare colore alle altre):
-# grigio per lo zero-shot (riferimento senza training), poi blu e arancio come nel punto 1
-RUN_COLORS = ["#8c8c8c", "#2a78d6", "#eb6834"]
+# grigio per lo zero-shot (riferimento senza training), poi blu e arancio come nel punto 1, viola per la 3b
+RUN_COLORS = ["#8c8c8c", "#2a78d6", "#eb6834", "#7b4fc9"]
 # Coppie (prima, dopo) per i grafici del guadagno per classe
 GAIN_PAIRS = [("Zero-shot (Cityscapes)", "Fine-tuning da ImageNet"),
-              ("Fine-tuning da ImageNet", "Fine-tuning da Cityscapes")]
+              ("Fine-tuning da ImageNet", "Fine-tuning da Cityscapes"),
+              ("Fine-tuning da Cityscapes", "Fine-tuning da Cityscapes, conv congelati")]
 GAIN_COLORS = ("#1baf7a", "#d64545")  # differenza positiva / negativa
 
 N_QUALITATIVE = 4
@@ -61,7 +68,7 @@ TIMING_WARMUP, TIMING_STEPS = 10, 50
 def available_runs() -> dict[str, tuple[str, object, str]]:
     """Run con test_metrics.json già presente, con il loro colore fisso."""
     runs = {}
-    for (name, (init, run_dir)), color in zip(RUNS.items(), RUN_COLORS):
+    for (name, (init, run_dir, _)), color in zip(RUNS.items(), RUN_COLORS):
         if (run_dir / "test_metrics.json").exists():
             runs[name] = (init, run_dir, color)
         else:
@@ -71,7 +78,7 @@ def available_runs() -> dict[str, tuple[str, object, str]]:
 
 def file_tag(name: str) -> str:
     """Nome della run -> pezzo di nome di file: "Fine-tuning da ImageNet" -> "imagenet"."""
-    return RUNS[name][0].replace("-", "_")
+    return RUNS[name][2]
 
 
 # ------------------------------------------------------------------ metriche dalla confusion matrix
@@ -162,6 +169,40 @@ def plot_loss_curves(runs: dict) -> None:
     ax.legend()
     fig.tight_layout()
     fig.savefig(OUT_DIR / "loss_curves.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_ce_dice_curves(runs: dict) -> None:
+    """CE (sinistra) e Dice (destra) per epoca, train tratteggiata e val continua. Solo le run che le hanno
+    nel log.csv (colonne train_ce, train_dice, val_ce, val_dice: dalla variante 3b in poi)."""
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5), sharex=True)
+    plotted = False
+    for name, (_, run_dir, color) in runs.items():
+        if not (run_dir / "log.csv").exists():
+            continue
+        with open(run_dir / "log.csv", newline="") as f:
+            log = list(csv.DictReader(f))
+        if "val_ce" not in log[0]:  # run vecchia: solo la loss totale
+            continue
+        epochs = [int(row["epoch"]) for row in log]
+        for ax, part in zip(axes, ("ce", "dice")):
+            ax.plot(epochs, [float(row[f"train_{part}"]) for row in log], "--", color=color, linewidth=1.5,
+                    label=f"{name}: train")
+            ax.plot(epochs, [float(row[f"val_{part}"]) for row in log], "-", color=color, linewidth=2,
+                    label=f"{name}: val")
+        plotted = True
+    if not plotted:
+        print("Nessuna run con CE e Dice separate nel log: salto ce_dice_curves.png")
+        plt.close(fig)
+        return
+    axes[0].set(xlabel="epoca", ylabel="cross-entropy", title="Cross-entropy")
+    axes[1].set(xlabel="epoca", ylabel="Dice loss (1 - Dice medio)", title="Dice loss")
+    for ax in axes:
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=9)
+    fig.suptitle("CamVid: componenti della loss CE + Dice (tratteggiata = train, continua = validazione)")
+    fig.tight_layout()
+    fig.savefig(OUT_DIR / "ce_dice_curves.png", dpi=150)
     plt.close(fig)
 
 
@@ -311,6 +352,7 @@ def main() -> None:
             plot_iou_gain(metrics, runs, before, after)
     plot_val_miou(runs)
     plot_loss_curves(runs)
+    plot_ce_dice_curves(runs)
     plot_per_class(metrics, runs, "iou")
     plot_per_class(metrics, runs, "f1")
     plot_recall_pred_gt(metrics, runs)

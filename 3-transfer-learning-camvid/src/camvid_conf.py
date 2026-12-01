@@ -150,7 +150,13 @@ LOSS = "ce_dice"       # ce / ce_dice (la migliore del punto 1)
 #   "imagenet"   variante 2: VGG16 ImageNet, testa nuova a 11 classi (come le run del punto 1, ma su CamVid)
 #   "cityscapes" variante 3: tutta la FCN di Cityscapes (CITYSCAPES_CKPT), classificatori ridotti a 11 classi
 INIT = "cityscapes"
-RUN_NAME = f"es3_{MODEL}_{LOSS}_{INIT}"  # cartella di output, es. outputs/es3_fcn8s_ce_dice_imagenet/
+# Variante 3b: cosa resta congelato durante il fine-tuning (con INIT = "cityscapes")
+#   "none" tutto allenabile (varianti 2 e 3)
+#   "conv" conv1-conv5 congelati (feature di Cityscapes conservate, skip pool3/pool4 comprese);
+#          si allenano fc6, fc7, classificatori e upsampling allenabili
+FREEZE = "conv"
+# Cartella di output, es. outputs/es3_fcn8s_ce_dice_imagenet/ o es3_fcn8s_ce_dice_cityscapes_freeze_conv/
+RUN_NAME = f"es3_{MODEL}_{LOSS}_{INIT}" + ("" if FREEZE == "none" else f"_freeze_{FREEZE}")
 
 # Variante 3: per ogni classe CamVid, la classe Cityscapes "rappresentante" di cui si copiano i pesi dei
 # classificatori (score_fr, score_pool4, score_pool3). Per le classi accorpate si sceglie la più frequente
