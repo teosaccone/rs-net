@@ -563,6 +563,94 @@ def run_center_ch0_all_layers(
         )
 
 
+def run_output_all_classes(
+    models: dict[str, tuple[torch.nn.Module, dict[str, Any]]],
+    steps: int,
+    input_size: tuple[int, int],
+    seed: int,
+    out_dir: Path,
+    records: list[dict[str, Any]],
+) -> None:
+    """Genera e plotta in un unico file le mappe AM di tutti i 19 canali del layer 'output'."""
+    arches = [a for a in ("fcn32s", "fcn8s") if a in models]
+    first_info = models[arches[0]][1]
+    n_class = int(first_info["n_class"])
+    class_names = list(first_info["class_names"])
+
+    cfg = ActivationMaximizationConfig(
+        input_size=input_size,
+        steps=steps,
+        lr=0.05,
+        param_mode="fourier",
+        objective_mode="contrast",
+        contrast_weight=0.5,
+        tv_weight=1.5,
+        l2_weight=0.2,
+        jitter_px=6,
+        seed=seed,
+    )
+
+    per_arch: dict[str, list[AMResult]] = {}
+    for arch in arches:
+        am = ActivationMaximization(models[arch][0])
+        res_list: list[AMResult] = []
+        for idx in range(n_class):
+            cls_name = class_names[idx]
+            res = am.maximize("output", target_idx=idx, cfg=cfg)
+            res_list.append(res)
+            _record_result(
+                records,
+                out_dir / "tiles",
+                f"output_all_{arch}_ch{idx:02d}_{cls_name.replace(' ', '_')}",
+                arch,
+                res,
+                f"output ch {idx} ({cls_name})",
+            )
+        per_arch[arch] = res_list
+
+    rows_imgs: list[list[np.ndarray]] = []
+    rows_titles: list[list[str]] = []
+
+    if len(arches) == 2:
+        half = (n_class + 1) // 2
+        for r in range(half):
+            row_i: list[np.ndarray] = []
+            row_t: list[str] = []
+            for idx in (r, r + half):
+                if idx >= n_class:
+                    continue
+                cls_name = class_names[idx]
+                for arch in arches:
+                    res = per_arch[arch][idx]
+                    row_i.append(res.image_np)
+                    row_t.append(f"ch {idx}: {cls_name} | {arch.upper()}\n(act {res.final_activation:.2f})")
+            rows_imgs.append(row_i)
+            rows_titles.append(row_t)
+        title = f"Layer 'output' — Tutti i {n_class} canali (FCN-32s vs FCN-8s)"
+        cell_size = (2.8, 2.9)
+    else:
+        arch = arches[0]
+        n_cols = 5
+        for start in range(0, n_class, n_cols):
+            chunk = range(start, min(start + n_cols, n_class))
+            rows_imgs.append([per_arch[arch][idx].image_np for idx in chunk])
+            rows_titles.append([
+                f"ch {idx}: {class_names[idx]}\n(act {per_arch[arch][idx].final_activation:.2f})"
+                for idx in chunk
+            ])
+        title = f"{arch.upper()} — Layer 'output': tutti i {n_class} canali"
+        cell_size = (2.8, 2.9)
+
+    _render_grid(
+        rows_imgs,
+        row_labels=[],
+        col_labels=rows_titles,
+        title=title,
+        save_path=out_dir / f"exp_output_all_{n_class}_classes.png",
+        cell_size=cell_size,
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Activation Maximization per FCN-8s e FCN-32s (Kaggle-ready).")
     parser.add_argument(
@@ -653,6 +741,9 @@ def main() -> None:
         if data_root is not None:
             print(f"Trovato dataset Cityscapes in '{data_root}': esecuzione Exp 5 (real vs synthetic)...")
             run_optional_real_comparison(models, ref_channels, data_root, steps, input_size, args.seed, out_dir, records)
+
+    # Tutti i 19 canali del layer 'output' in un unico file dedicato
+    run_output_all_classes(models, steps, input_size, args.seed, out_dir, records)
 
     elapsed = time.perf_counter() - t0
     summary = {
