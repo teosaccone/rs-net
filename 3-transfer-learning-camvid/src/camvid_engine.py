@@ -4,6 +4,7 @@ Uguali al punto 1: dice_loss, compute_loss, train_one_epoch (AMP, clipping, accu
 evaluate. Nuovo: build_model sceglie da dove partono i pesi (camvid_conf.INIT):
   "imagenet"   variante 2: VGG16 ImageNet + classificatori a zero con 11 uscite
   "cityscapes" variante 3: tutti i pesi della FCN di Cityscapes, classificatori ridotti da 19 a 11 classi
+Con camvid_conf.FREEZE = "conv" (variante 3b) conv1-conv5 restano congelati (freeze_layers).
 """
 import math
 
@@ -73,11 +74,23 @@ def create_model(init: str = conf.INIT, model_name: str = conf.MODEL) -> torch.n
     raise ValueError(f"INIT sconosciuto: {init}")
 
 
+def freeze_layers(model: torch.nn.Module, freeze: str = conf.FREEZE) -> None:
+    """Congela una parte della rete (requires_grad = False): quei pesi non ricevono gradiente né aggiornamenti.
+    VGG non ha BatchNorm, quindi non serve mettere niente in eval()."""
+    if freeze == "conv":
+        model.backbone.requires_grad_(False)  # conv1-conv5: tutto VGGBackbone.features
+    elif freeze != "none":
+        raise ValueError(f"FREEZE sconosciuto: {freeze}")
+
+
 def build_model(lr: float, wd: float, dropout: bool = True, momentum: float = 0.9,
-                init: str = conf.INIT, model_name: str = conf.MODEL):
+                init: str = conf.INIT, model_name: str = conf.MODEL, freeze: str = conf.FREEZE):
     """Rete + SGD + GradScaler, sempre con lo stesso seed (come build_model del punto 1)."""
     seed_everything(conf.SEED)
     model = create_model(init, model_name).cuda()
+    # Variante 3b: i pesi congelati restano fuori dall'optimizer (filtro sotto) -> niente momentum né wd;
+    # nessun parametro del backbone richiede gradiente, quindi il backward si ferma a fc6 e alle skip
+    freeze_layers(model, freeze)
     if not dropout:
         model.head.drop6.p = model.head.drop7.p = 0.0
     params = [p for p in model.parameters() if p.requires_grad]  # gli upsampling congelati restano fuori
@@ -106,21 +119,34 @@ def dice_loss(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1.0) -> 
     return 1 - dice[present].mean()
 
 
+def compute_loss_parts(logits: torch.Tensor, targets: torch.Tensor,
+                       dice_weight: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(loss, CE, Dice): la loss su cui si fa il backward e le due componenti, staccate dal grafo, da loggare.
+    Con dice_weight = 0 la Dice si calcola lo stesso (senza gradiente), solo per i log."""
+    ce = F.cross_entropy(logits.float(), targets, ignore_index=conf.IGNORE_INDEX)
+    if dice_weight > 0:
+        dice = dice_loss(logits, targets)
+        loss = ce + dice_weight * dice
+    else:
+        with torch.no_grad():
+            dice = dice_loss(logits, targets)
+        loss = ce
+    return loss, ce.detach(), dice.detach()
+
+
 def compute_loss(logits: torch.Tensor, targets: torch.Tensor, dice_weight: float) -> torch.Tensor:
     """Cross-entropy (pixel ignore esclusi) + dice_weight * Dice. Con dice_weight = 0 è la sola CE."""
-    loss = F.cross_entropy(logits.float(), targets, ignore_index=conf.IGNORE_INDEX)
-    if dice_weight > 0:
-        loss = loss + dice_weight * dice_loss(logits, targets)
-    return loss
+    return compute_loss_parts(logits, targets, dice_weight)[0]
 
 
 # ------------------------------------------------------------------ training e valutazione (identici al punto 1)
 def train_one_epoch(model, loader, optimizer, scaler, dice_weight, max_steps=None, ref_loss=None,
                     scheduler=None, max_grad_norm=None, grad_norms=None, accum_steps=1,
-                    cm=None, desc=None):
+                    cm=None, desc=None, loss_parts=None):
     """Restituisce (loss di ogni micro-batch, esplosa?). Parametri come in engine.py del punto 1:
     scheduler aggiornato a ogni passo, clipping a max_grad_norm, norme (prima del taglio) in grad_norms,
     gradient accumulation su accum_steps micro-batch, confusion matrix di train in cm, tqdm se desc.
+    Nuovo: se loss_parts è una lista, ci aggiunge (CE, Dice) di ogni micro-batch.
     Si ferma se la loss è NaN o supera 3 volte ref_loss.
     """
     model.train()
@@ -135,9 +161,11 @@ def train_one_epoch(model, loader, optimizer, scaler, dice_weight, max_steps=Non
 
         with torch.autocast("cuda", dtype=torch.float16):
             logits = model(imgs)
-            loss = compute_loss(logits, masks, dice_weight)
+            loss, ce, dice = compute_loss_parts(logits, masks, dice_weight)
 
         losses.append(loss.item())
+        if loss_parts is not None:
+            loss_parts.append((ce.item(), dice.item()))
         ref_loss = ref_loss or losses[0]
         if not math.isfinite(losses[-1]) or losses[-1] > 3 * ref_loss:
             pbar.close()
@@ -169,21 +197,28 @@ def train_one_epoch(model, loader, optimizer, scaler, dice_weight, max_steps=Non
 
 @torch.no_grad()
 def evaluate(model, loader, dice_weight, desc=None) -> dict:
-    """Loss media (pesata per pixel validi), mIoU, F1 medio, pixel accuracy, IoU per classe e confusion matrix."""
+    """Loss media (pesata per pixel validi), sue componenti CE e Dice (stessa media), mIoU, F1 medio,
+    pixel accuracy, IoU per classe e confusion matrix. La Dice è calcolata per batch (somme sul batch),
+    quindi dipende un po' dalla dimensione del batch del loader."""
     model.eval()
     cm = torch.zeros((conf.N_CLASSES, conf.N_CLASSES), dtype=torch.long, device="cuda")
-    loss_sum, n_pixels = 0.0, 0
+    loss_sum, ce_sum, dice_sum, n_pixels = 0.0, 0.0, 0.0, 0
     for imgs, masks in tqdm(loader, desc=desc, disable=desc is None, dynamic_ncols=True, leave=False):
         imgs, masks = imgs.cuda(), masks.cuda().long()
         with torch.autocast("cuda", dtype=torch.float16):
             logits = model(imgs)
         n_valid = int((masks != conf.IGNORE_INDEX).sum())
         if n_valid > 0:
-            loss_sum += compute_loss(logits, masks, dice_weight).item() * n_valid
+            loss, ce, dice = compute_loss_parts(logits, masks, dice_weight)
+            loss_sum += loss.item() * n_valid
+            ce_sum += ce.item() * n_valid
+            dice_sum += dice.item() * n_valid
             n_pixels += n_valid
         cm += confusion_matrix(logits.argmax(dim=1), masks, conf.N_CLASSES, conf.IGNORE_INDEX)
     return {
         "loss": loss_sum / max(n_pixels, 1),
+        "ce": ce_sum / max(n_pixels, 1),
+        "dice": dice_sum / max(n_pixels, 1),
         "miou": mean_iou(cm),
         "f1": mean_f1(cm),
         "pixel_acc": pixel_accuracy(cm),

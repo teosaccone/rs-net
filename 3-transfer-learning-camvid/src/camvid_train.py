@@ -55,6 +55,9 @@ HPARAMS = {
     # babysitting: lr 4.64e-3 migliore (val mIoU 0.761 in 10 epoche; 1e-2 esplode), norma gradiente mediana 2.0,
     # p99 10.8
     "es3_fcn8s_ce_dice_cityscapes": (4.64e-3, 6.65e-4, 1.0, 5.0),
+    # variante 3b: conv1-conv5 congelati (camvid_conf.FREEZE = "conv"). Babysitting: lr 1e-2 migliore
+    # (val mIoU 0.733 in 10 epoche; 1e-1 esplode), norma gradiente mediana 1.8, p99 5.5
+    "es3_fcn8s_ce_dice_cityscapes_freeze_conv": (1e-2, 6.65e-4, 1.0, 4.4),
 }
 LR, WD, DICE_WEIGHT, MAX_GRAD_NORM = HPARAMS[RUN_NAME]
 
@@ -145,12 +148,12 @@ def main() -> None:
 
     for epoch in range(start_epoch, EPOCHS + 1):
         lr = scheduler.get_last_lr()[0]
-        grad_norms = []
+        grad_norms, loss_parts = [], []
         train_cm = torch.zeros((conf.N_CLASSES, conf.N_CLASSES), dtype=torch.long, device="cuda")
         losses, exploded = train_one_epoch(model, train_dl, optimizer, scaler, DICE_WEIGHT, ref_loss=ref_loss,
                                            scheduler=scheduler, max_grad_norm=MAX_GRAD_NORM, grad_norms=grad_norms,
                                            accum_steps=ACCUM_STEPS, cm=train_cm,
-                                           desc=f"epoca {epoch}/{EPOCHS} train")
+                                           desc=f"epoca {epoch}/{EPOCHS} train", loss_parts=loss_parts)
         ref_loss = ref_loss or losses[0]
         if exploded:
             print("Loss esplosa: abbassa la LR.")
@@ -158,11 +161,17 @@ def main() -> None:
         val = evaluate(model, val_dl, DICE_WEIGHT, desc=f"epoca {epoch}/{EPOCHS} val")
         gn = summarize_grad_norms(grad_norms)
 
+        # CE e Dice separate (medie dei micro-batch per il train, pesate per pixel validi per la val):
+        # loss = CE + DICE_WEIGHT * Dice
+        train_ce, train_dice = np.mean(loss_parts, axis=0)
         history.append({"epoch": epoch, "lr": lr, "train_loss": float(np.mean(losses)),
-                        "train_miou": mean_iou(train_cm), "val_loss": val["loss"], "val_miou": val["miou"], **gn})
+                        "train_miou": mean_iou(train_cm), "val_loss": val["loss"], "val_miou": val["miou"], **gn,
+                        "train_ce": float(train_ce), "train_dice": float(train_dice),
+                        "val_ce": val["ce"], "val_dice": val["dice"]})
         save_history(history)
         print(f"epoca {epoch:3d}/{EPOCHS} | lr {lr:.2e} | train loss {history[-1]['train_loss']:.4f} "
               f"| val loss {val['loss']:.4f} | train mIoU {history[-1]['train_miou']:.4f} | val mIoU {val['miou']:.4f}")
+        print(f"    CE train {train_ce:.4f} / val {val['ce']:.4f} | Dice train {train_dice:.4f} / val {val['dice']:.4f}")
         print(f"    norma gradiente: mediana {gn['grad_norm_median']:.2f} | 95° perc. {gn['grad_norm_p95']:.2f} "
               f"| max {gn['grad_norm_max']:.2f} | tagliati {gn['clipped_pct']:.0f}% (soglia {MAX_GRAD_NORM})")
 
