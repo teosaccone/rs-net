@@ -46,7 +46,10 @@ class ActivationMaximizationConfig:
     steps: int = 300
     lr: float = 0.05
     param_mode: Literal["fourier", "pixel"] = "fourier"
-    fft_decay_power: float = 1.0
+    fft_decay_power: float = 1.2
+    color_decorrelate: bool = True
+    chroma_scale: float = 0.28
+    logit_l2_weight: float = 0.025
     init_std: float = 0.05
     objective_mode: Literal["mean", "center", "contrast"] = "mean"
     contrast_weight: float = 0.5
@@ -74,12 +77,22 @@ class AMResult:
 
 
 class _FourierImageParam(nn.Module):
-    """Parameterizzazione nello spazio di Fourier 2D con decadimento spettrale 1/f^p."""
+    """Parameterizzazione nello spazio di Fourier 2D con decadimento 1/f^p e decorrelazione colore opponent."""
 
-    def __init__(self, height: int, width: int, decay_power: float, init_std: float, device: torch.device):
+    def __init__(
+        self,
+        height: int,
+        width: int,
+        decay_power: float,
+        init_std: float,
+        color_decorrelate: bool,
+        chroma_scale: float,
+        device: torch.device,
+    ):
         super().__init__()
         self.height = height
         self.width = width
+        self.color_decorrelate = color_decorrelate
 
         fy = torch.fft.fftfreq(height, d=1.0, device=device)[:, None]
         fx = torch.fft.rfftfreq(width, d=1.0, device=device)[None, :]
@@ -89,13 +102,30 @@ class _FourierImageParam(nn.Module):
         scale = scale / torch.sqrt(torch.mean(scale ** 2))
         self.register_buffer("scale", scale[None, None, :, :])  # [1, 1, H, W//2+1]
 
+        # Base ortonormale opponent-color (luminanza, rosso-verde, giallo-blu):
+        # riduce le tinte "neon" sbilanciando l'energia verso la luminanza naturale.
+        s1 = 1.0 / math.sqrt(3.0)
+        s2 = 1.0 / math.sqrt(2.0)
+        s3 = 1.0 / math.sqrt(6.0)
+        color_mat = torch.tensor(
+            [
+                [s1, s1, s1],
+                [s2 * chroma_scale, -s2 * chroma_scale, 0.0],
+                [s3 * chroma_scale, s3 * chroma_scale, -2.0 * s3 * chroma_scale],
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        self.register_buffer("color_mat", color_mat)
+
         spec_init = torch.randn(1, 3, height, width // 2 + 1, 2, device=device) * init_std
         self.spectrum = nn.Parameter(spec_init)
 
-    def forward(self) -> torch.Tensor:
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor]:
         complex_spec = torch.view_as_complex(self.spectrum) * self.scale
         spatial = torch.fft.irfft2(complex_spec, s=(self.height, self.width), norm="ortho")
-        return torch.sigmoid(spatial)
+        rgb_logits = torch.einsum("bchw,cd->bdhw", spatial, self.color_mat) if self.color_decorrelate else spatial
+        return torch.sigmoid(rgb_logits), rgb_logits
 
 
 class _PixelImageParam(nn.Module):
@@ -105,8 +135,8 @@ class _PixelImageParam(nn.Module):
         super().__init__()
         self.logits = nn.Parameter(torch.randn(1, 3, height, width, device=device) * init_std)
 
-    def forward(self) -> torch.Tensor:
-        return torch.sigmoid(self.logits)
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.sigmoid(self.logits), self.logits
 
 
 def total_variation_loss(img_01: torch.Tensor) -> torch.Tensor:
@@ -217,7 +247,10 @@ class ActivationMaximization:
     def _build_param(self, cfg: ActivationMaximizationConfig) -> nn.Module:
         h, w = cfg.input_size
         if cfg.param_mode == "fourier":
-            return _FourierImageParam(h, w, cfg.fft_decay_power, cfg.init_std, self.device)
+            return _FourierImageParam(
+                h, w, cfg.fft_decay_power, cfg.init_std,
+                cfg.color_decorrelate, cfg.chroma_scale, self.device,
+            )
         if cfg.param_mode == "pixel":
             return _PixelImageParam(h, w, cfg.init_std, self.device)
         raise ValueError(f"param_mode non valido: {cfg.param_mode}")
@@ -261,7 +294,7 @@ class ActivationMaximization:
             pre_hook = pre_hook_ctx.__enter__() if pre_hook_ctx is not None else None
             for step in range(cfg.steps):
                 optimizer.zero_grad()
-                img_01 = param_mod()
+                img_01, raw_logits = param_mod()
                 x_norm = self._normalize(img_01)
 
                 # Riduce progressivamente l'ampiezza della trasformazione negli ultimi step per nitidezza.
@@ -301,7 +334,8 @@ class ActivationMaximization:
 
                 tv = total_variation_loss(img_01)
                 l2 = ((img_01 - 0.5) ** 2).mean()
-                loss = -obj_for_grad + cfg.tv_weight * tv + cfg.l2_weight * l2
+                logit_l2 = (raw_logits ** 2).mean()
+                loss = -obj_for_grad + cfg.tv_weight * tv + cfg.l2_weight * l2 + cfg.logit_l2_weight * logit_l2
 
                 loss.backward()
                 optimizer.step()
@@ -318,7 +352,8 @@ class ActivationMaximization:
                 hook_ctx.__exit__(None, None, None)
 
         with torch.no_grad():
-            final_01 = param_mod().clamp(0.0, 1.0)
+            final_01, _ = param_mod()
+            final_01 = final_01.clamp(0.0, 1.0)
             final_norm = self._normalize(final_01).detach().cpu()
             image_np = final_01[0].permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import random
 import time
 from typing import Any
 
@@ -124,13 +125,15 @@ def run_ablation_priors(
     variants = [
         ("Pixel raw", ActivationMaximizationConfig(
             input_size=input_size, steps=steps, lr=0.08, param_mode="pixel",
+            color_decorrelate=False, logit_l2_weight=0.0,
             tv_weight=0.0, l2_weight=0.0, jitter_px=0, scale_range=(1.0, 1.0), rotate_deg=0.0, seed=seed
         )),
         ("Pixel + TV/L2/Jitter", ActivationMaximizationConfig(
             input_size=input_size, steps=steps, lr=0.08, param_mode="pixel",
+            color_decorrelate=False, logit_l2_weight=0.0,
             tv_weight=2.0, l2_weight=0.2, jitter_px=6, scale_range=(0.95, 1.05), rotate_deg=3.0, seed=seed
         )),
-        ("Fourier + TV/L2/Jitter", ActivationMaximizationConfig(
+        ("Fourier + Feature Vis", ActivationMaximizationConfig(
             input_size=input_size, steps=steps, lr=0.05, param_mode="fourier",
             tv_weight=1.5, l2_weight=0.2, jitter_px=6, scale_range=(0.95, 1.05), rotate_deg=3.0, seed=seed
         )),
@@ -651,6 +654,130 @@ def run_output_all_classes(
     )
 
 
+def _get_layer_num_channels(model: torch.nn.Module, layer_name: str, input_size: tuple[int, int]) -> int:
+    """Determina il numero di canali in uscita del layer tramite un forward dummy su device del modello."""
+    device = next(model.parameters()).device
+    dummy = torch.zeros(1, 3, input_size[0], input_size[1], device=device)
+    if layer_name == "output":
+        with torch.no_grad():
+            return int(model(dummy).shape[1])
+    from activation_maximization import FeatureHook
+    with torch.no_grad(), FeatureHook(model, layer_name) as hook:
+        _ = model(dummy)
+        if hook.activation is None:
+            raise RuntimeError(f"Layer '{layer_name}' non attraversato durante forward.")
+        return int(hook.activation.shape[1])
+
+
+def run_random_layer_channels(
+    models: dict[str, tuple[torch.nn.Module, dict[str, Any]]],
+    layer_name: str,
+    n_samples: int,
+    steps: int,
+    input_size: tuple[int, int],
+    seed: int,
+    out_dir: Path,
+    records: list[dict[str, Any]],
+    exclude_ch0: bool = True,
+) -> list[int]:
+    """Visualizza in modalità `center` fino a `n_samples` altri canali casuali di `layer_name`."""
+    if n_samples <= 0:
+        return []
+
+    arches = [a for a in ("fcn32s", "fcn8s") if a in models]
+    first_model, first_info = models[arches[0]]
+    n_ch = _get_layer_num_channels(first_model, layer_name, input_size)
+    pool = [i for i in range(n_ch) if not (exclude_ch0 and i == 0)]
+    k = min(n_samples, len(pool))
+    channels = random.Random(seed).sample(pool, k)
+
+    if k < n_samples:
+        print(
+            f"[INFO] Il layer '{layer_name}' ha {n_ch} canali totali (0..{n_ch - 1}): "
+            f"campionati tutti i {k} altri canali disponibili (escluso ch 0)."
+        )
+
+    cfg = ActivationMaximizationConfig(
+        input_size=input_size,
+        steps=steps,
+        lr=0.05,
+        param_mode="fourier",
+        objective_mode="center",
+        tv_weight=1.5,
+        l2_weight=0.35,
+        jitter_px=2,
+        scale_range=(0.95, 1.05),
+        rotate_deg=3.0,
+        seed=seed,
+    )
+
+    short_layer = layer_name.split(".")[-1]
+    is_class_layer = layer_name in ("head.score_fr", "score_pool4", "score_pool3", "output")
+    class_names = list(first_info["class_names"])
+
+    per_arch: dict[str, list[AMResult]] = {}
+    for arch in arches:
+        am = ActivationMaximization(models[arch][0])
+        res_list: list[AMResult] = []
+        for ch in channels:
+            res = am.maximize(layer_name, target_idx=ch, cfg=cfg)
+            res_list.append(res)
+            _record_result(
+                records,
+                out_dir / "tiles",
+                f"{short_layer}_{arch}_ch{ch:04d}",
+                arch,
+                res,
+                f"{short_layer} ch {ch}",
+            )
+        per_arch[arch] = res_list
+
+    rows_imgs: list[list[np.ndarray]] = []
+    rows_titles: list[list[str]] = []
+
+    def _ch_label(ch: int) -> str:
+        if is_class_layer and ch < len(class_names):
+            return f"ch {ch} ({class_names[ch]})"
+        return f"ch {ch}"
+
+    if len(arches) == 2:
+        half = (len(channels) + 1) // 2
+        for r in range(half):
+            row_i: list[np.ndarray] = []
+            row_t: list[str] = []
+            for pos in (r, r + half):
+                if pos >= len(channels):
+                    continue
+                ch = channels[pos]
+                for arch in arches:
+                    res = per_arch[arch][pos]
+                    row_i.append(res.image_np)
+                    row_t.append(f"{_ch_label(ch)} | {arch.upper()}\n(act {res.final_activation:.2f})")
+            rows_imgs.append(row_i)
+            rows_titles.append(row_t)
+    else:
+        arch = arches[0]
+        n_cols = 5
+        for start in range(0, len(channels), n_cols):
+            chunk = range(start, min(start + n_cols, len(channels)))
+            rows_imgs.append([per_arch[arch][pos].image_np for pos in chunk])
+            rows_titles.append([
+                f"{_ch_label(channels[pos])}\n(act {per_arch[arch][pos].final_activation:.2f})"
+                for pos in chunk
+            ])
+
+    note = f"tutti i {k} altri canali su {n_ch}" if k < n_samples else f"{k} canali casuali su {n_ch}"
+    _render_grid(
+        rows_imgs,
+        row_labels=[],
+        col_labels=rows_titles,
+        title=f"Layer '{layer_name}' (`center`) — {note}",
+        save_path=out_dir / f"exp_{short_layer}_channels.png",
+        cell_size=(2.8, 2.9),
+    )
+    return channels
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Activation Maximization per FCN-8s e FCN-32s (Kaggle-ready).")
     parser.add_argument(
@@ -665,6 +792,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-root", type=Path, default=None, help="Percorso opzionale Cityscapes (solo per Exp 5 in --mode full).")
     parser.add_argument("--steps", type=int, default=260, help="Iterazioni di ottimizzazione per target.")
     parser.add_argument("--n-filters", type=int, default=4, help="Numero di filtri per layer in Exp 2 (--mode full).")
+    parser.add_argument("--extra-layer", type=str, default="head.score_fr", help="Layer extra di cui campionare canali casuali (`center`).")
+    parser.add_argument("--extra-n", type=int, default=20, help="Numero massimo di altri canali casuali per --extra-layer (0 per disabilitare).")
     parser.add_argument("--img-size", type=int, nargs=2, default=list(xai_conf.TARGET_INPUT_SIZE), metavar=("H", "W"))
     parser.add_argument("--seed", type=int, default=xai_conf.SEED)
     parser.add_argument("--skip-data", action="store_true", help="Forza modalità data-free anche se DATA_ROOT esiste.")
@@ -745,6 +874,11 @@ def main() -> None:
     # Tutti i 19 canali del layer 'output' in un unico file dedicato
     run_output_all_classes(models, steps, input_size, args.seed, out_dir, records)
 
+    # Campionamento casuale di altri canali (default: head.score_fr, fino a 20 canali)
+    extra_channels = run_random_layer_channels(
+        models, args.extra_layer, args.extra_n, steps, input_size, args.seed, out_dir, records
+    )
+
     elapsed = time.perf_counter() - t0
     summary = {
         "mode": args.mode,
@@ -754,6 +888,8 @@ def main() -> None:
         "elapsed_seconds": round(elapsed, 2),
         "steps": steps,
         "n_filters": n_filters,
+        "extra_layer": args.extra_layer,
+        "extra_channels": extra_channels,
         "input_size": list(input_size),
         "checkpoints": {
             arch: {
